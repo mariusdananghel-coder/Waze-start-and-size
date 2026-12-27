@@ -1,0 +1,185 @@
+name: Build Waze size APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/wazesize.yml']
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v5
+        with: {gradle-version: '8.7'}
+      - name: Create project
+        run: |
+          J=ws/src/main/java/ro/wazesize
+          mkdir -p $J
+          cat > ws/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'ws'
+          EOF
+          cat > ws/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'ro.wazesize'
+            compileSdk 34
+            defaultConfig { applicationId 'ro.wazesize'; minSdk 29; targetSdk 28; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > ws/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <application android:label="WazeSize" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".WazeService"/>
+              <receiver android:name=".BootReceiver" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > $J/BootReceiver.java <<'EOF'
+          package ro.wazesize;
+          import android.content.*;
+          public class BootReceiver extends BroadcastReceiver {
+            @Override public void onReceive(Context c, Intent i) {
+              c.startForegroundService(new Intent(c, WazeService.class).putExtra("boot", true));
+            }
+          }
+          EOF
+          cat > $J/WazeService.java <<'EOF'
+          package ro.wazesize;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.Rect;
+          import android.os.*;
+
+          public class WazeService extends Service {
+            static final String DEFAULT_BOUNDS = "0 90 1440 1200";
+            private final Handler h = new Handler(Looper.getMainLooper());
+            private long slept;
+
+            static String launch(Context c, boolean restart) {
+              try {
+                String[] p = c.getSharedPreferences("w", 0).getString("bounds", DEFAULT_BOUNDS).trim().split("\\s+");
+                ActivityOptions o = ActivityOptions.makeBasic().setLaunchBounds(new Rect(
+                    Integer.parseInt(p[0]), Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3])));
+                try {
+                  ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class).invoke(o, 5);
+                } catch (Exception ignored) {
+                  // launch bounds alone still request a window
+                }
+                int flags = Intent.FLAG_ACTIVITY_NEW_TASK | (restart ? Intent.FLAG_ACTIVITY_CLEAR_TASK : 0);
+                try {
+                  c.startActivity(new Intent().setClassName("com.waze", "com.waze.MainActivity").addFlags(flags), o.toBundle());
+                } catch (Exception e) {
+                  c.startActivity(c.getPackageManager().getLaunchIntentForPackage("com.waze").addFlags(flags), o.toBundle());
+                }
+                return "Waze start requested";
+              } catch (Exception e) {
+                return "Error: " + e;
+              }
+            }
+
+            private final Runnable tick = new Runnable() {
+              @Override public void run() {
+                long s = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis();
+                if (s - slept > 10000) h.postDelayed(() -> launch(WazeService.this, false), 8000);
+                slept = s;
+                h.postDelayed(this, 5000);
+              }
+            };
+
+            @Override public void onCreate() {
+              super.onCreate();
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("w", "WazeSize", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "w")
+                  .setSmallIcon(android.R.drawable.ic_menu_mapmode).setContentTitle("WazeSize is running").build());
+              slept = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis();
+              h.post(tick);
+            }
+
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (i != null && i.getBooleanExtra("boot", false)) h.postDelayed(() -> launch(this, true), 10000);
+              return START_STICKY;
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+          cat > $J/MainActivity.java <<'EOF'
+          package ro.wazesize;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            private TextView status;
+
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL);
+              l.setPadding(48, 48, 48, 48);
+              status = new TextView(this);
+              status.setTextSize(22);
+              EditText box = new EditText(this);
+              box.setTextSize(26);
+              box.setText(getSharedPreferences("w", 0).getString("bounds", WazeService.DEFAULT_BOUNDS));
+              l.addView(status);
+              l.addView(box);
+              add(l, "Save and start Waze", () -> {
+                getSharedPreferences("w", 0).edit().putString("bounds", box.getText().toString()).apply();
+                show(WazeService.launch(this, true));
+              });
+              add(l, "Allow display over other apps", () -> {
+                try {
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                      Uri.parse("package:" + getPackageName())));
+                } catch (Exception e) {
+                  show("Run once by telnet: appops set ro.wazesize SYSTEM_ALERT_WINDOW allow");
+                }
+              });
+              setContentView(l);
+              startForegroundService(new Intent(this, WazeService.class));
+            }
+
+            @Override protected void onResume() {
+              super.onResume();
+              show("Window size: left top right bottom");
+            }
+
+            private void add(LinearLayout l, String text, Runnable action) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setTextSize(24);
+              b.setOnClickListener(v -> action.run());
+              l.addView(b);
+            }
+
+            private void show(String message) {
+              status.setText(message + "\nDisplay over other apps: "
+                  + (Settings.canDrawOverlays(this) ? "allowed" : "NOT allowed"));
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle -p ws assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: WazeSize-apk
+          path: ws/build/outputs/apk/debug/*.apk
